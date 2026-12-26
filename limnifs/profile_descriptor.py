@@ -11,8 +11,8 @@ Rust parser ``limnifs-core::profile_descriptor``::
 
     version (u8 = 1) | name_len (u8) | name (name_len) | flags (u8)
 
-``name_len`` is honoured only when ``0 < name_len <= 64``; otherwise
-no name bytes follow and the descriptor is unnamed.
+``name_len`` is ``0..=64``; ``0`` means the descriptor is unnamed and
+any value above 64 is ``Corrupt`` (spec bit-level/56).
 """
 
 from __future__ import annotations
@@ -78,8 +78,12 @@ def parse_profile_descriptor(cursor: Cursor) -> ProfileDescriptor:
             f"(supported: {PROFILE_DESCRIPTOR_SECTION_VERSION})"
         )
     name_len = cursor.read_u8()
+    if name_len > MAX_NAME_LEN:
+        raise CorruptError(
+            f"profile_descriptor: name_len {name_len} exceeds {MAX_NAME_LEN}"
+        )
     profile_name: str | None = None
-    if 0 < name_len <= MAX_NAME_LEN:
+    if name_len > 0:
         name_bytes = cursor.read(name_len)
         try:
             profile_name = name_bytes.decode("utf-8")
