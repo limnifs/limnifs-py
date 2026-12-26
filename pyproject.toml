@@ -24,6 +24,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Optional codec backend: ZSTD drops (incl. dictionary-aided ones,
+# spec §5.13) raise UnsupportedFeatureError without this extra.
+zstd = ["zstandard>=0.23"]
 dev = [
     "pytest>=7.0",
     "ruff>=0.4",
