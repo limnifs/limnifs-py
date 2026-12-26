@@ -6,6 +6,10 @@ Each ``*Spec`` is a declarative description of one section. The
 for v0.1 required sections; optional sections are absent and use
 ``BLAKE3(b"")`` in their Merkle slot).
 
+The optional trailer can carry a profile descriptor and a dictionary
+section (§5.11 writer order); neither has a Merkle slot, so they change
+the bytes without changing the root.
+
 This is the generator side of the conformance suite. It uses
 :func:`limnifs.merkle.compute_merkle_root` to derive each vector's
 expected ``ManifestRoot``. The parser side never shares code with
@@ -20,6 +24,10 @@ from enum import IntEnum
 from struct import pack
 from typing import Literal
 
+from limnifs.dictionary_section import (
+    DICTIONARY_SECTION_VERSION,
+    DICTIONARY_SECTION_VERSION_2,
+)
 from limnifs.feature_flags import FEATURE_FLAGS_SECTION_VERSION
 from limnifs.format_types import ManifestRoot, SlabId
 from limnifs.history import HISTORY_SECTION_VERSION
@@ -30,6 +38,7 @@ from limnifs.merkle import (
     hash_section,
 )
 from limnifs.metadata_reference import METADATA_REFERENCE_SECTION_VERSION
+from limnifs.profile_descriptor import MAX_NAME_LEN, PROFILE_DESCRIPTOR_SECTION_VERSION
 from limnifs.slab_index import SLAB_INDEX_SECTION_VERSION
 
 
@@ -88,6 +97,41 @@ class HistoryEntrySpec:
     params: bytes = b""
 
 
+@dataclass(frozen=True, slots=True, eq=True)
+class ProfileDescriptorSpec:
+    """Optional trailer member 1: the writer profile (§5.11)."""
+
+    profile_name: str | None = None
+    flags: int = 0
+
+
+@dataclass(frozen=True, slots=True, eq=True)
+class InlineDictionarySpec:
+    """Version-1 dictionary entry: bytes inline in the manifest."""
+
+    codec_id: int
+    class_id: int
+    data: bytes
+
+
+@dataclass(frozen=True, slots=True, eq=True)
+class DictionaryRefSpec:
+    """Version-2 dictionary entry: names the dictionary drop."""
+
+    codec_id: int
+    class_id: int
+    drop_id: bytes
+
+
+@dataclass(frozen=True, slots=True, eq=True)
+class DictionarySectionSpec:
+    """Optional trailer member 2 (§5.13). The wire version follows the
+    entry type: inline entries encode as version 1, drop references as
+    version 2; mixing the two is rejected."""
+
+    entries: tuple[InlineDictionarySpec | DictionaryRefSpec, ...] = ()
+
+
 @dataclass(slots=True, eq=True)
 class ManifestSpec:
     """Declarative description of a complete v0.1 manifest."""
@@ -97,6 +141,8 @@ class ManifestSpec:
     metadata_reference: MetadataReferenceSpec | None = None
     slab_index: list[SlabIndexEntrySpec] = field(default_factory=list)
     history: list[HistoryEntrySpec] = field(default_factory=list)
+    profile_descriptor: ProfileDescriptorSpec | None = None
+    dictionary_section: DictionarySectionSpec | None = None
 
 
 @dataclass(slots=True, eq=True)
@@ -140,6 +186,13 @@ class ManifestBuilder:
         history_start = len(out)
         self._encode_history(out)
         history_end = len(out)
+
+        # Optional trailer in writer order (§5.11): profile descriptor,
+        # then dictionary section. Neither carries a Merkle slot.
+        if self._spec.profile_descriptor is not None:
+            self._encode_profile_descriptor(out)
+        if self._spec.dictionary_section is not None:
+            self._encode_dictionary_section(out)
 
         section_hashes = SectionHashes(
             metadata=metadata_hash,
@@ -220,6 +273,49 @@ class ManifestBuilder:
             out += pack("<I", len(entry.params))
             out += entry.params
 
+    def _encode_profile_descriptor(self, out: bytearray) -> None:
+        desc = self._spec.profile_descriptor
+        assert desc is not None  # checked by the caller
+        out.append(PROFILE_DESCRIPTOR_SECTION_VERSION)
+        name = (desc.profile_name or "").encode("utf-8")
+        if len(name) > MAX_NAME_LEN:
+            raise ValueError(
+                f"profile name {desc.profile_name!r} exceeds {MAX_NAME_LEN} bytes"
+            )
+        out.append(len(name))
+        out += name
+        out.append(desc.flags)
+
+    def _encode_dictionary_section(self, out: bytearray) -> None:
+        section = self._spec.dictionary_section
+        assert section is not None  # checked by the caller
+        entries = section.entries
+        all_inline = all(isinstance(e, InlineDictionarySpec) for e in entries)
+        all_drop_refs = all(isinstance(e, DictionaryRefSpec) for e in entries)
+        if entries and all_inline:
+            out.append(DICTIONARY_SECTION_VERSION)
+            out.append(len(entries))
+            for entry in entries:
+                assert isinstance(entry, InlineDictionarySpec)
+                out.append(entry.codec_id)
+                out.append(entry.class_id)
+                out += pack("<I", len(entry.data))
+                out += entry.data
+        elif all_drop_refs:
+            out.append(DICTIONARY_SECTION_VERSION_2)
+            out.append(len(entries))
+            for entry in entries:
+                assert isinstance(entry, DictionaryRefSpec)
+                if len(entry.drop_id) != 32:
+                    raise ValueError("DictionaryRefSpec.drop_id must be 32 bytes")
+                out.append(entry.codec_id)
+                out.append(entry.class_id)
+                out += entry.drop_id
+        else:
+            raise ValueError(
+                "DictionarySectionSpec cannot mix inline and drop-reference entries"
+            )
+
 
 def _encode_locator(out: bytearray, uri: str) -> None:
     encoded = uri.encode("utf-8")
@@ -228,15 +324,19 @@ def _encode_locator(out: bytearray, uri: str) -> None:
 
 
 __all__ = [
+    "DictionaryRefSpec",
+    "DictionarySectionSpec",
     "FeatureFlagSpec",
     "HeaderSpec",
     "HistoryEntrySpec",
     "HistoryOpSpec",
+    "InlineDictionarySpec",
     "ManifestArtifact",
     "ManifestBuilder",
     "ManifestSpec",
     "MetadataReferenceExternalSpec",
     "MetadataReferenceInlinedSpec",
     "MetadataReferenceSpec",
+    "ProfileDescriptorSpec",
     "SlabIndexEntrySpec",
 ]

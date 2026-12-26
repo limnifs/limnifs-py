@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from limnifs.cursor import Cursor
-from limnifs.drop_record import parse_drop_record
+from limnifs.drop_record import NO_DICT, parse_drop_record
 from limnifs.error import BadMagicError, CorruptError, UnsupportedFeatureError
 from limnifs.slab_header import (
     SLAB_FORMAT_VERSION,
@@ -19,6 +19,8 @@ def _make_slab(drops: list[tuple[bytes, bytes]]) -> bytes:
     """Build a slab with the given (drop_id, plaintext) pairs.
 
     Uses store codec, plaintext AEAD, no EC — matching the v0.1 writer.
+    Drop records are the spec's 50-byte layout with ``dict_id =
+    NO_DICT`` and ``flags = 0``.
     """
     drop_records = bytearray()
     solid_window = bytearray()
@@ -31,6 +33,8 @@ def _make_slab(drops: list[tuple[bytes, bytes]]) -> bytes:
         drop_records.append(0x00)  # solid_window_index
         drop_records.extend(offset_in_window.to_bytes(4, "little"))
         drop_records.extend(plaintext_len.to_bytes(4, "little"))
+        drop_records.append(NO_DICT)  # dict_id
+        drop_records.append(0x00)  # flags
         solid_window.extend(plaintext)
     slab_content = bytes(drop_records) + bytes(solid_window)
     total_length = SLAB_HEADER_LEN + len(slab_content)

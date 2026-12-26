@@ -14,19 +14,14 @@ from pathlib import Path
 
 from limnifs.cursor import Cursor
 from limnifs.error import ParseError
-from limnifs.feature_flags import parse_feature_flags_section
-from limnifs.header import parse_manifest_header
-from limnifs.history import parse_history_section
 from limnifs.inode import ContentHandleKind
-from limnifs.merkle import (
-    SectionHashes,
-    compute_merkle_root,
-    hash_empty_section,
-    hash_section,
+from limnifs.manifest import (
+    dictionary_section_from_manifest,
+    section_hashes,
+    walk_required_sections,
 )
+from limnifs.merkle import compute_merkle_root
 from limnifs.metadata import parse_metadata_blob
-from limnifs.metadata_reference import parse_metadata_reference_section
-from limnifs.slab_index import parse_slab_index_section
 
 
 def _read_file(path: Path) -> bytes:
@@ -79,66 +74,17 @@ def _metadata_summary(blob_bytes: bytes) -> dict[str, object]:
 
 
 def _verify_bytes(buf: bytes) -> dict[str, object]:
-    cursor = Cursor(buf)
+    walk = walk_required_sections(buf)
+    header = walk.header
+    flags = walk.feature_flags
+    metadata_reference = walk.metadata_reference
+    slab_index = walk.slab_index
+    history = walk.history
 
-    header_start = cursor.position
-    header = parse_manifest_header(cursor)
-    header_end = cursor.position
+    extra_bytes_after_history = len(buf) - walk.trailer_start
+    dictionary_section = dictionary_section_from_manifest(buf, walk=walk)
 
-    flags_start = cursor.position
-    flags = parse_feature_flags_section(cursor)
-    flags_end = cursor.position
-
-    meta_ref_start = cursor.position
-    metadata_reference = parse_metadata_reference_section(cursor)
-    meta_ref_end = cursor.position
-
-    slab_index_start = cursor.position
-    slab_index = parse_slab_index_section(cursor)
-    slab_index_end = cursor.position
-
-    # Optional sections based on feature flags.
-    ec_params_start = cursor.position
-    has_ec = flags.get(0x0001) is not None
-    if has_ec:
-        from limnifs.ec_params import parse_ec_params_section
-        parse_ec_params_section(cursor)
-    ec_params_end = cursor.position
-
-    dms_policy_start = cursor.position
-    has_dms = flags.get(0x0002) is not None
-    if has_dms:
-        from limnifs.dms_policy import parse_dms_policy_section
-        parse_dms_policy_section(cursor)
-    dms_policy_end = cursor.position
-
-    history_start = cursor.position
-    history = parse_history_section(cursor)
-    history_end = cursor.position
-
-    extra_bytes_after_history = cursor.remaining_len
-
-    section_hashes = SectionHashes(
-        metadata=metadata_reference.metadata_hash,
-        format_header=hash_section(buf[header_start:header_end]),
-        feature_flags=hash_section(buf[flags_start:flags_end]),
-        metadata_reference=hash_section(buf[meta_ref_start:meta_ref_end]),
-        slab_index=hash_section(buf[slab_index_start:slab_index_end]),
-        crypto_params=hash_empty_section(),
-        ec_params=(
-            hash_section(buf[ec_params_start:ec_params_end])
-            if has_ec
-            else hash_empty_section()
-        ),
-        dms_policy=(
-            hash_section(buf[dms_policy_start:dms_policy_end])
-            if has_dms
-            else hash_empty_section()
-        ),
-        delta_linkage=hash_empty_section(),
-        history=hash_section(buf[history_start:history_end]),
-    )
-    merkle_root = compute_merkle_root(section_hashes)
+    merkle_root = compute_merkle_root(section_hashes(walk, buf))
 
     report: dict[str, object] = {
         "magic": "LMFS",
@@ -149,15 +95,23 @@ def _verify_bytes(buf: bytes) -> dict[str, object]:
             {"flag_id": e.flag_id, "required": e.required} for e in flags.entries
         ],
         "metadata_inlined": metadata_reference.is_inlined,
+        "metadata_codec": metadata_reference.codec,
         "slab_index_entries": len(slab_index),
         "history_entries": len(history),
         "extra_bytes_after_history": extra_bytes_after_history,
+        "dictionary_section": (
+            None
+            if dictionary_section is None
+            else {"version": dictionary_section.version, "entries": len(dictionary_section)}
+        ),
         "merkle_root": str(merkle_root),
     }
 
-    if metadata_reference.is_inlined and metadata_reference.inline_metadata:
+    if metadata_reference.is_inlined:
         try:
-            report.update(_metadata_summary(metadata_reference.inline_metadata))
+            inline_metadata = metadata_reference.decoded_inline_metadata()
+            if inline_metadata is not None:
+                report.update(_metadata_summary(inline_metadata))
         except ParseError:
             pass
 
@@ -183,10 +137,16 @@ def _print_human(path: Path, report: dict[str, object]) -> None:
     print(f"  metadata:            {metadata_kind}")
     print(f"  slab index:          {report['slab_index_entries']} entries")
     print(f"  history:             {report['history_entries']} entries")
+    dictionary = report["dictionary_section"]
+    if isinstance(dictionary, dict):
+        print(
+            f"  dictionary section:  version {dictionary['version']}, "
+            f"{dictionary['entries']} entries"
+        )
     if int(report["extra_bytes_after_history"]) > 0:
         print(
             f"  warning:             {report['extra_bytes_after_history']} extra bytes "
-            f"after history (optional sections present, not parsed)"
+            f"after history (optional sections present, not fully parsed)"
         )
     print(f"  merkle root:         {report['merkle_root']}")
 
