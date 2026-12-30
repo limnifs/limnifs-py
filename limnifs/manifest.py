@@ -209,7 +209,7 @@ def dictionary_section_from_manifest(
     buffer: bytes,
     walk: ManifestWalk | None = None,
 ) -> DictionarySection | None:
-    """Locate the dictionary section (either version) in the trailer.
+    """Locate the dictionary section (version 1, 2 or 3) in the trailer.
 
     Probes the two layouts seen in the wild (spec §5.13 rule 7):
 

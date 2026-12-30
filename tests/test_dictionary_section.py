@@ -321,7 +321,7 @@ class TestParseV2:
         with pytest.raises(TruncatedError):
             parse_dictionary_section_any(Cursor(encoded[:-cut]))
 
-    @pytest.mark.parametrize("version", [0, 3, 4, 0xFF])
+    @pytest.mark.parametrize("version", [0, 4, 0xFF])
     def test_unknown_version_fails_closed(self, version: int) -> None:
         with pytest.raises(UnsupportedFeatureError, match=f"dictionary_section version {version}"):
             parse_dictionary_section_any(Cursor(bytes([version, 0])))
@@ -755,9 +755,18 @@ class TestZstdWithoutExtra:
 
 def _limni_binary() -> str | None:
     explicit = os.environ.get("LIMNI_BIN")
-    if explicit:
-        return explicit if Path(explicit).is_file() else None
-    return shutil.which("limni")
+    binary = explicit if explicit else shutil.which("limni")
+    if not binary or not Path(binary).is_file():
+        return None
+    # Older limni builds predate profiles/transforms; skip the Rust
+    # interop tests rather than failing on an incompatible binary.
+    try:
+        proc = subprocess.run(
+            [binary, "limn", "--help"], capture_output=True, text=True, timeout=15
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return binary if "--profile" in proc.stdout else None
 
 
 requires_limni = pytest.mark.skipif(
@@ -849,7 +858,12 @@ class TestRealDictionaryImage:
         assert section is not None, "fixture must carry a dictionary section"
         assert section.version == 2
         assert not section.is_empty
-        assert len(real_image.manifest) - manifest.walk.trailer_start == 2 + 34 * len(section)
+        # The trailer starts with an optional profile descriptor; the
+        # dictionary section is the final member (writer order, §5.11).
+        section_offset = len(real_image.manifest) - (2 + 34 * len(section))
+        assert section_offset >= manifest.walk.trailer_start
+        assert real_image.manifest[section_offset] == 2
+        assert real_image.manifest[section_offset + 1] == len(section)
         for entry in section.entries:
             assert isinstance(entry, DictionaryRef)
             assert entry.codec_id == CODEC_ZSTD
@@ -896,11 +910,15 @@ class TestRealDictionaryImage:
     def test_tampered_section_drop_id_is_corrupt(self, real_image: RealImage) -> None:
         manifest = parse_manifest(real_image.manifest)
         assert manifest.dictionary_section is not None
+        original_section = manifest.dictionary_section
         store = SlabStore.load(real_image.dir, manifest.walk.slab_index)
-        # Flip the first drop_id byte of the first v2 entry: the entry
-        # begins at trailer_start + 2 and drop_id at +2 within it.
+        # Flip the first drop_id byte of the first v2 entry: the section
+        # is the trailer's final member (an optional profile descriptor
+        # may precede it), entries start at +2 and drop_id at +2 within
+        # an entry.
+        section_offset = len(real_image.manifest) - (2 + 34 * len(original_section))
         tampered = bytearray(real_image.manifest)
-        tampered[manifest.walk.trailer_start + 4] ^= 0x01
+        tampered[section_offset + 4] ^= 0x01
         section = dictionary_section_from_manifest(bytes(tampered))
         assert section is not None
         with pytest.raises(CorruptError, match="not present in any slab"):

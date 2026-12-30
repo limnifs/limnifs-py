@@ -13,23 +13,64 @@ Part of the [LimniFS](https://github.com/limnifs) project.
 ## Installation
 
 ```
-pip install limnifs          # base install: blake3 + lz4 only
-pip install limnifs[zstd]    # adds ZSTD decoding (python-zstandard)
+pip install limnifs            # base install: blake3 + lz4 only
+pip install limnifs[zstd]      # adds ZSTD decoding (python-zstandard)
+pip install limnifs[brotli]    # adds Brotli decoding (brotli)
+pip install limnifs[all]       # zstd + brotli
 ```
 
-The base install reads every manifest and slab structure, including the
-dictionary section (spec §5.13) and version-2 content-addressed
-dictionary drops. ZSTD-coded data — standalone ZSTD drops,
-dictionary-aided drops and ZSTD-compressed metadata blobs — needs the
-optional `zstd` extra; without it those reads raise
+`xz`, `transforms` are capability markers with no third-party dependencies:
+the `xz` (0x03), `text-xform` (0x32), `shuffle+xz` (0x33) and `xml-xform`
+(0x34) decoders run on Python's standard-library `lzma` module and are
+available in the base install whenever CPython was built with `lzma`.
+
+### Supported codecs
+
+| Id | Codec | Backend | Notes |
+|---:|---|---|---|
+| `0x00` | store | base | identity |
+| `0x01` | lz4 | base | LZ4 block with 4-byte LE size prefix |
+| `0x02` | zstd | `[zstd]` | standalone and dictionary-aided frames |
+| `0x03` | xz | stdlib `lzma` | LZMA2 in an XZ container; warm-start preset dictionary |
+| `0x04` | brotli | `[brotli]` | Brotli frames (also metadata blobs) |
+| `0x32` | text-xform | stdlib `lzma` | `TXF1` word-replacing transform over XZ; warm start |
+| `0x33` | shuffle+xz | stdlib `lzma` | `ByteShuffle` (item size 4) ahead of XZ; warm start |
+| `0x34` | xml-xform | stdlib `lzma` | `XMF1` word + XML markup-token transform over XZ; warm start |
+| `0x35` | ml-xform | — | recognised, no decoder (`UnsupportedFeatureError`) |
+| `0x36` | precomp-deflate | — | recognised, no decoder (`UnsupportedFeatureError`) |
+| `0x37` | precomp-jpeg | — | recognised, no decoder (`UnsupportedFeatureError`) |
+
+Codecs whose optional backend is not installed raise
 `UnsupportedFeatureError` and everything else keeps working.
+
+## Dictionary section
+
+The base install reads every manifest and slab structure, including the
+dictionary section (spec bit-level/55, §5.13) in all three wire versions:
+
+- **v1** — inline dictionary bytes.
+- **v2** — content-addressed dictionary drops (`DropId = BLAKE3(bytes)`).
+- **v3** — the v2 entry layout plus **warm-start prefix entries**: a
+  prefix-capable `codec_id` (`0x03`, `0x32`, `0x33`, `0x34`) names a *source*
+  drop whose plaintext's **canonical prefix view** (spec bit-level/59) is the
+  consumer drop's LZMA preset dictionary. `0x02` entries keep v2 semantics;
+  any other codec id is `UnsupportedFeatureError`.
+
+For v3, the source drop is decoded lazily on first use, its plaintext is
+verified against the entry's `drop_id` (`BLAKE3`), the canonical prefix view is
+derived with `limnifs.derive_prefix(codec_id, source_plaintext)`, and the view
+is cached in a bounded working set. Chained sources recurse up to 64 levels;
+a missing source, decode failure, hash mismatch, codec mismatch, or exceeded
+chain fails closed with `CorruptError`.
 
 ## Tests
 
 ```
-pip install -e .[dev,zstd]
+pip install -e .[dev,all]
 pytest
 ```
 
-Tests that build a dictionary-bearing image with the Rust `limni` writer
-skip unless it is on `PATH` (or `LIMNI_BIN` points at it).
+Tests that build images with the Rust `limni` writer skip unless it is on
+`PATH` (or `LIMNI_BIN` points at it). Set `LIMNI_V3_IMAGE` to a warm-start
+`max-ratio` image directory to run the version-3 Rust-interop check against
+it.

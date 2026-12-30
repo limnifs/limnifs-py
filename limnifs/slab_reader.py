@@ -4,37 +4,56 @@ Mirrors ``limnifs-core::slab_reader`` / ``slab_store``. Walks a slab's
 drop records to derive the solid-window boundary (the writer does not
 emit an explicit ``drop_count``; the reader computes it from
 ``total_length - Σ len_in_window``). ``plaintext_for(drop_id)``
-returns the decompressed bytes for a drop, supporting store (0x00) and
-LZ4 (0x01) natively and ZSTD (0x02) through the optional ``zstd``
-extra. Dict-aided drops (``dict_id != NO_DICT``, spec §5.13) take
-their dictionary from the ``dictionaries`` map; a drop naming an id
-with no matching entry is ``Corrupt`` (§3.3).
+returns the decompressed bytes for a drop, supporting store (0x00),
+LZ4 (0x01), xz (0x03) and the profile transforms (0x32/0x33/0x34),
+ZSTD (0x02) through the optional ``zstd`` extra and Brotli (0x04)
+through the optional ``brotli`` extra. Dict-aided drops
+(``dict_id != NO_DICT``, spec §5.13) take their dictionary from the
+``dictionaries`` map; a drop naming an id with no matching entry is
+``Corrupt`` (§3.3).
 
 :class:`SlabStore` binds the slabs of one image to a
-``DropId → (slab, record)`` index and holds the resolved dictionaries,
-so a version-2 dictionary section can be resolved through the store
-itself (the dictionary drop is a standalone ``NO_DICT`` drop).
+``DropId → (slab, record)`` index and holds the resolved dictionaries
+plus the dictionary-section version-3 warm-start prefix sources. A
+version-2 (or version-3 ZSTD) dictionary drop resolves through the
+store itself (the dictionary drop is a standalone ``NO_DICT`` drop). A
+version-3 prefix source resolves lazily: the store decodes the source
+drop, verifies ``BLAKE3(plaintext) == source_drop_id``, derives the
+canonical prefix view for the entry's codec (spec bit-level/59) and
+caches it in a bounded working set. Chained sources recurse with a
+depth bound (:data:`MAX_PREFIX_CHAIN`); any failure fails the consumer
+decode closed with :class:`CorruptError`.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from limnifs.codec import decompress
+from limnifs.codec import decompress, derive_prefix
 from limnifs.cursor import Cursor
 from limnifs.dictionary_section import (
     DictionarySection,
+    PrefixSource,
     ResolvedDictionary,
-    resolve_dictionaries,
+    resolve_dictionary_section,
 )
 from limnifs.drop_record import DROP_RECORD_LEN, DropRecord, parse_drop_record
-from limnifs.error import CorruptError, UnsupportedFeatureError
+from limnifs.error import CorruptError, ParseError, UnsupportedFeatureError
+from limnifs.format_types import DropId
+from limnifs.merkle import hash_section
 from limnifs.slab_header import SlabHeader, parse_slab_header
 from limnifs.slab_index import SlabIndex
 
 #: Prefix of a local sidecar locator; writers emit ``file:<flat name>``.
 FILE_LOCATOR_PREFIX = "file:"
+
+#: Maximum chained warm-start prefix resolution depth (spec bit-level/59).
+MAX_PREFIX_CHAIN = 64
+
+#: Bound on the store's cached canonical prefix views (8 MiB x 16).
+PREFIX_CACHE_MAX_BYTES = 128 * 1024 * 1024
 
 
 @dataclass(slots=True)
@@ -71,6 +90,8 @@ class SlabView:
         self,
         record: DropRecord,
         dictionaries: dict[int, ResolvedDictionary] | None = None,
+        *,
+        prefix_lookup: Callable[[int, int], bytes | None] | None = None,
     ) -> bytes:
         """Decode one drop record to plaintext, raising on any problem.
 
@@ -78,7 +99,10 @@ class SlabView:
         this reader (``UnsupportedFeatureError``). A dict-aided drop
         must find an entry whose ``class_id`` equals its ``dict_id``
         and whose ``codec_id`` equals its codec (§3.3); otherwise
-        ``CorruptError``.
+        ``CorruptError``. Trained dictionary bytes come from
+        ``dictionaries``; a version-3 warm-start prefix view is fetched
+        through ``prefix_lookup(dict_id, codec_id)`` (the slab store
+        supplies the resolved canonical prefix view).
         """
         if record.representation.aead != 0x00:
             raise UnsupportedFeatureError(
@@ -90,27 +114,49 @@ class SlabView:
                 "seekable container drop (bit-level/48-seekable-container.md)"
             )
         raw = self.raw_bytes_for(record)
+        if not record.uses_dictionary:
+            return decompress(
+                record.representation.codec, raw, record.plaintext_len
+            )
         dictionary: bytes | None = None
-        if record.uses_dictionary:
-            entry = (dictionaries or {}).get(record.dict_id)
-            if entry is None or entry.codec_id != record.representation.codec:
+        prefix_view: bytes | None = None
+        entry = (dictionaries or {}).get(record.dict_id)
+        if entry is not None:
+            if entry.codec_id != record.representation.codec:
                 raise CorruptError(
                     f"drop references dict_id 0x{record.dict_id:02X} "
                     f"(codec 0x{record.representation.codec:02X}) but no "
                     "dictionary_section entry matches"
                 )
             dictionary = entry.data
+        elif prefix_lookup is not None:
+            prefix_view = prefix_lookup(record.dict_id, record.representation.codec)
+            if prefix_view is None:
+                raise CorruptError(
+                    f"drop references dict_id 0x{record.dict_id:02X} "
+                    f"(codec 0x{record.representation.codec:02X}) but no "
+                    "dictionary_section entry matches"
+                )
+        else:
+            raise CorruptError(
+                f"drop references dict_id 0x{record.dict_id:02X} "
+                f"(codec 0x{record.representation.codec:02X}) but no "
+                "dictionary_section entry matches"
+            )
         return decompress(
             record.representation.codec,
             raw,
             record.plaintext_len,
             dictionary=dictionary,
+            prefix_view=prefix_view,
         )
 
     def plaintext_for(
         self,
         drop_id: bytes,
         dictionaries: dict[int, ResolvedDictionary] | None = None,
+        *,
+        prefix_lookup: Callable[[int, int], bytes | None] | None = None,
     ) -> tuple[bool, bytes | Exception | None]:
         """Return ``(True, plaintext)`` on success, ``(False, error)`` on
         an unsupported representation or corrupt drop, or
@@ -120,7 +166,9 @@ class SlabView:
         if record is None:
             return False, None
         try:
-            return True, self.decode_record(record, dictionaries)
+            return True, self.decode_record(
+                record, dictionaries, prefix_lookup=prefix_lookup
+            )
         except (CorruptError, UnsupportedFeatureError) as e:
             return False, e
 
@@ -198,16 +246,25 @@ def local_sidecar_name(uri: str) -> str:
 
 @dataclass(slots=True)
 class SlabStore:
-    """All slabs of one image with a ``DropId → slab`` index and the
-    resolved dictionaries (``dict_id`` → bytes). Slab ordinals match
-    the manifest's ``slab_index`` order."""
+    """All slabs of one image with a ``DropId → slab`` index, the
+    resolved dictionaries (``dict_id`` → bytes) and the dictionary
+    section version-3 warm-start prefix sources (``dict_id`` →
+    :class:`PrefixSource`). Slab ordinals match the manifest's
+    ``slab_index`` order."""
 
     slabs: list[SlabView] = field(default_factory=list)
     dictionaries: dict[int, ResolvedDictionary] = field(default_factory=dict)
+    prefix_sources: dict[int, PrefixSource] = field(default_factory=dict)
     #: ``DropId → (slab ordinal, record index)``, rebuilt from ``slabs``.
     _drop_index: dict[bytes, tuple[int, int]] = field(
         init=False, default_factory=dict, repr=False
     )
+    #: Bounded cache of derived canonical prefix views keyed by class_id.
+    _prefix_cache: dict[int, bytes] = field(
+        init=False, default_factory=dict, repr=False
+    )
+    _prefix_cache_bytes: int = field(init=False, default=0, repr=False)
+    _prefix_depth: int = field(init=False, default=0, repr=False)
 
     def __post_init__(self) -> None:
         self.reindex()
@@ -237,13 +294,21 @@ class SlabStore:
     def install_dictionaries(self, section: DictionarySection) -> None:
         """Resolve ``section`` through this store and install the results.
 
-        Version-2 entries are resolved through the store itself, so it
-        must already be loaded; the dictionary drop is a standalone
-        ``NO_DICT`` drop, so no dictionaries are needed beforehand.
-        Fails closed with :class:`CorruptError` on a missing drop, a
-        decode failure, or a ``DropId`` mismatch.
+        Version-2 entries (and version-3 ZSTD entries) are resolved
+        through the store itself, so it must already be loaded; the
+        dictionary drop is a standalone ``NO_DICT`` drop, so no
+        dictionaries are needed beforehand. Version-3 warm-start prefix
+        entries are installed as descriptors and resolved lazily on
+        first use. Fails closed with :class:`CorruptError` on a missing
+        dictionary drop, a decode failure, or a ``DropId`` mismatch, and
+        with :class:`UnsupportedFeatureError` for an unknown version-3
+        entry codec.
         """
-        self.dictionaries = resolve_dictionaries(section, self.plaintext_for)
+        resolved = resolve_dictionary_section(section, self.plaintext_for)
+        self.dictionaries = resolved.dictionaries
+        self.prefix_sources = resolved.prefix_sources
+        self._prefix_cache = {}
+        self._prefix_cache_bytes = 0
 
     def record_for(self, drop_id: bytes) -> tuple[SlabView, DropRecord] | None:
         located = self._drop_index.get(drop_id)
@@ -259,11 +324,84 @@ class SlabStore:
         if located is None:
             return None
         slab, record = located
-        return slab.decode_record(record, self.dictionaries)
+        return slab.decode_record(
+            record, self.dictionaries, prefix_lookup=self._prefix_view_for_drop
+        )
+
+    def _prefix_view_for_drop(self, dict_id: int, codec_id: int) -> bytes | None:
+        """The canonical prefix view a version-3 consumer drop decodes with.
+
+        ``None`` when no version-3 entry matches ``dict_id`` **and**
+        ``codec_id`` (spec bit-level/59 rule 3: a consumer codec that
+        differs from the entry's is ``Corrupt``).
+        """
+        source = self.prefix_sources.get(dict_id)
+        if source is None or source.codec_id != codec_id:
+            return None
+        return self._resolve_prefix_view(source)
+
+    def _resolve_prefix_view(self, source: PrefixSource) -> bytes:
+        """Resolve (and cache) a prefix source's canonical prefix view.
+
+        Decodes the source drop through the normal path (it may itself
+        be a prefix consumer), verifies ``BLAKE3(plaintext) ==
+        source_drop_id``, and derives the codec's canonical prefix view.
+        Fails closed with :class:`CorruptError` on a missing source, a
+        decode failure, a hash mismatch, or a chain deeper than
+        :data:`MAX_PREFIX_CHAIN`.
+        """
+        cached = self._prefix_cache.get(source.class_id)
+        if cached is not None:
+            return cached
+        label = (
+            f"prefix source drop {source.source_drop_id} "
+            f"(codec 0x{source.codec_id:02X}, class {source.class_id})"
+        )
+        if self._prefix_depth >= MAX_PREFIX_CHAIN:
+            raise CorruptError(
+                f"{label}: warm-start prefix chain exceeds depth {MAX_PREFIX_CHAIN}"
+            )
+        self._prefix_depth += 1
+        try:
+            located = self.record_for(source.source_drop_id.raw)
+            if located is None:
+                raise CorruptError(f"{label}: not present in any slab")
+            slab, record = located
+            try:
+                plaintext = slab.decode_record(
+                    record,
+                    self.dictionaries,
+                    prefix_lookup=self._prefix_view_for_drop,
+                )
+            except ParseError as e:
+                raise CorruptError(f"{label}: decode failed: {e}") from e
+            actual = hash_section(plaintext)
+            if actual != source.source_drop_id.raw:
+                raise CorruptError(
+                    f"{label}: commitment mismatch — BLAKE3(plaintext) = "
+                    f"{DropId.from_bytes(actual)}, section entry references "
+                    f"{source.source_drop_id}"
+                )
+            view = derive_prefix(source.codec_id, plaintext)
+            if view is None:
+                raise UnsupportedFeatureError(
+                    f"codec 0x{source.codec_id:02X} has no warm-start prefix (xz layer)"
+                )
+            if len(view) <= PREFIX_CACHE_MAX_BYTES:
+                if self._prefix_cache_bytes + len(view) > PREFIX_CACHE_MAX_BYTES:
+                    self._prefix_cache.clear()
+                    self._prefix_cache_bytes = 0
+                self._prefix_cache[source.class_id] = view
+                self._prefix_cache_bytes += len(view)
+            return view
+        finally:
+            self._prefix_depth -= 1
 
 
 __all__ = [
     "FILE_LOCATOR_PREFIX",
+    "MAX_PREFIX_CHAIN",
+    "PREFIX_CACHE_MAX_BYTES",
     "SlabStore",
     "SlabView",
     "local_sidecar_name",

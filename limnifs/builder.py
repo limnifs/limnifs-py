@@ -27,6 +27,7 @@ from typing import Literal
 from limnifs.dictionary_section import (
     DICTIONARY_SECTION_VERSION,
     DICTIONARY_SECTION_VERSION_2,
+    DICTIONARY_SECTION_VERSION_3,
 )
 from limnifs.feature_flags import FEATURE_FLAGS_SECTION_VERSION
 from limnifs.format_types import ManifestRoot, SlabId
@@ -116,7 +117,8 @@ class InlineDictionarySpec:
 
 @dataclass(frozen=True, slots=True, eq=True)
 class DictionaryRefSpec:
-    """Version-2 dictionary entry: names the dictionary drop."""
+    """Version-2/3 dictionary entry: names the dictionary drop (or, in
+    version 3 with a prefix-capable codec, the warm-start source drop)."""
 
     codec_id: int
     class_id: int
@@ -124,12 +126,28 @@ class DictionaryRefSpec:
 
 
 @dataclass(frozen=True, slots=True, eq=True)
+class PrefixSourceSpec:
+    """Version-3 warm-start prefix entry: ``source_drop_id`` names the
+    drop whose canonical prefix view is the consumer's preset dictionary."""
+
+    codec_id: int
+    class_id: int
+    source_drop_id: bytes
+
+
+DictionarySectionEntrySpec = InlineDictionarySpec | DictionaryRefSpec | PrefixSourceSpec
+
+
+@dataclass(frozen=True, slots=True, eq=True)
 class DictionarySectionSpec:
     """Optional trailer member 2 (§5.13). The wire version follows the
     entry type: inline entries encode as version 1, drop references as
-    version 2; mixing the two is rejected."""
+    version 2 (or version 3 when ``version=3`` is requested), and any
+    :class:`PrefixSourceSpec` forces version 3. Mixing inline entries
+    with drop references is rejected."""
 
-    entries: tuple[InlineDictionarySpec | DictionaryRefSpec, ...] = ()
+    entries: tuple[DictionarySectionEntrySpec, ...] = ()
+    version: int | None = None
 
 
 @dataclass(slots=True, eq=True)
@@ -290,31 +308,61 @@ class ManifestBuilder:
         section = self._spec.dictionary_section
         assert section is not None  # checked by the caller
         entries = section.entries
-        all_inline = all(isinstance(e, InlineDictionarySpec) for e in entries)
-        all_drop_refs = all(isinstance(e, DictionaryRefSpec) for e in entries)
-        if entries and all_inline:
-            out.append(DICTIONARY_SECTION_VERSION)
-            out.append(len(entries))
+        has_inline = any(isinstance(e, InlineDictionarySpec) for e in entries)
+        has_prefix = any(isinstance(e, PrefixSourceSpec) for e in entries)
+        has_ref = any(isinstance(e, DictionaryRefSpec) for e in entries)
+        if has_inline and (has_prefix or has_ref):
+            raise ValueError(
+                "DictionarySectionSpec cannot mix inline and drop-reference entries"
+            )
+        if has_prefix:
+            version = DICTIONARY_SECTION_VERSION_3
+        elif has_inline and entries:
+            version = DICTIONARY_SECTION_VERSION
+        else:
+            version = (
+                section.version
+                if section.version is not None
+                else DICTIONARY_SECTION_VERSION_2
+            )
+            if version == DICTIONARY_SECTION_VERSION and not entries:
+                pass  # empty version-1 section
+            elif version not in (
+                DICTIONARY_SECTION_VERSION_2,
+                DICTIONARY_SECTION_VERSION_3,
+            ):
+                raise ValueError(
+                    f"DictionarySectionSpec.version must be 1 (empty), 2 or 3, "
+                    f"got {version}"
+                )
+        if section.version is not None and section.version != version:
+            raise ValueError(
+                f"DictionarySectionSpec.version {section.version} is incompatible "
+                f"with the entry types (encodes as version {version})"
+            )
+        out.append(version)
+        out.append(len(entries))
+        if version == DICTIONARY_SECTION_VERSION:
             for entry in entries:
                 assert isinstance(entry, InlineDictionarySpec)
                 out.append(entry.codec_id)
                 out.append(entry.class_id)
                 out += pack("<I", len(entry.data))
                 out += entry.data
-        elif all_drop_refs:
-            out.append(DICTIONARY_SECTION_VERSION_2)
-            out.append(len(entries))
-            for entry in entries:
+            return
+        for entry in entries:
+            if isinstance(entry, PrefixSourceSpec):
+                drop_id = entry.source_drop_id
+                if len(drop_id) != 32:
+                    raise ValueError("PrefixSourceSpec.source_drop_id must be 32 bytes")
+            else:
                 assert isinstance(entry, DictionaryRefSpec)
-                if len(entry.drop_id) != 32:
+                drop_id = entry.drop_id
+                if len(drop_id) != 32:
                     raise ValueError("DictionaryRefSpec.drop_id must be 32 bytes")
-                out.append(entry.codec_id)
-                out.append(entry.class_id)
-                out += entry.drop_id
-        else:
-            raise ValueError(
-                "DictionarySectionSpec cannot mix inline and drop-reference entries"
-            )
+            out.append(entry.codec_id)
+            out.append(entry.class_id)
+            out += drop_id
 
 
 def _encode_locator(out: bytearray, uri: str) -> None:
@@ -325,6 +373,7 @@ def _encode_locator(out: bytearray, uri: str) -> None:
 
 __all__ = [
     "DictionaryRefSpec",
+    "DictionarySectionEntrySpec",
     "DictionarySectionSpec",
     "FeatureFlagSpec",
     "HeaderSpec",
@@ -337,6 +386,7 @@ __all__ = [
     "MetadataReferenceExternalSpec",
     "MetadataReferenceInlinedSpec",
     "MetadataReferenceSpec",
+    "PrefixSourceSpec",
     "ProfileDescriptorSpec",
     "SlabIndexEntrySpec",
 ]
