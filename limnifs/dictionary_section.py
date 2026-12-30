@@ -1,22 +1,32 @@
 """Dictionary section parser per spec §5.13
-(bit-level/55-dictionary-section.md).
+(bit-level/55-dictionary-section.md, bit-level/59-cross-group-prefix.md).
 
-Carries trained compression dictionaries (currently ZSTD) that drop
-records reference through ``dict_id`` (byte 48 of the drop record).
-An entry's ``class_id`` is the dictionary id a drop's ``dict_id``
+Carries trained compression dictionaries (ZSTD) that drop records
+reference through ``dict_id`` (byte 48 of the drop record), and — from
+version 3 — warm-start prefix sources for the XZ-family codecs. An
+entry's ``class_id`` is the dictionary id a drop's ``dict_id``
 resolves to (0 = text, 1 = binary today) and ``codec_id`` is the codec
-the dictionary targets.
+the entry targets.
 
 - **Version 1** (inline): the dictionary bytes live in the manifest.
 - **Version 2** (content-addressed): each entry names a normal drop;
   the dictionary bytes live in a slab, ``DropId = BLAKE3(bytes)``.
+- **Version 3** (warm-start prefix sources): the same 34-byte entry
+  layout as version 2. A ``codec_id`` of ``0x02`` (ZSTD) keeps the
+  version-2 trained-dictionary semantics; a prefix-capable codec
+  (``0x03`` xz, ``0x32`` text-xform, ``0x33`` shuffle+xz, ``0x34``
+  xml-xform) names a *source* drop whose plaintext's canonical prefix
+  view is the consumer's LZMA preset dictionary. Any other codec id in
+  a version-3 entry is :class:`UnsupportedFeatureError`.
 
-The section carries no Merkle slot: version-2 bytes are committed
+The section carries no Merkle slot: version-2/3 bytes are committed
 transitively (``ManifestRoot → slab_index → SlabId → slab bytes →
-dictionary drop record → DropId``), which is why
-:func:`resolve_dictionaries` MUST verify ``BLAKE3(plaintext) ==
-drop_id`` for every version-2 entry and fail closed on a missing
-drop, a decode failure, or a mismatch.
+drop record → DropId``), which is why :func:`resolve_dictionary_section`
+MUST verify ``BLAKE3(plaintext) == drop_id`` for every trained
+dictionary entry and why a prefix source's drop id is verified when the
+source is resolved (spec bit-level/59). A prefix source is resolved
+lazily by the slab store because deriving its canonical prefix view
+requires decoding the source drop.
 """
 
 from __future__ import annotations
@@ -24,6 +34,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from limnifs.codec import CODEC_ZSTD, supports_prefix
 from limnifs.cursor import Cursor
 from limnifs.drop_record import NO_DICT
 from limnifs.error import CorruptError, ParseError, UnsupportedFeatureError
@@ -36,10 +47,14 @@ DICTIONARY_SECTION_VERSION = 1
 #: Section version 2: entries reference content-addressed drops.
 DICTIONARY_SECTION_VERSION_2 = 2
 
+#: Section version 3: version-2 entries plus warm-start prefix sources.
+DICTIONARY_SECTION_VERSION_3 = 3
+
 #: Version-1 ceiling on one dictionary's inline bytes (spec rule 4).
 MAX_DICT_SIZE = 1024 * 1024
 
-#: Width of one version-2 entry: codec_id (1) + class_id (1) + drop_id (32).
+#: Width of one version-2/version-3 entry:
+#: codec_id (1) + class_id (1) + drop_id (32).
 DICT_ENTRY_V2_LEN = 34
 
 
@@ -54,11 +69,22 @@ class InlineDictionary:
 
 @dataclass(frozen=True, slots=True, eq=True)
 class DictionaryRef:
-    """Version-2 entry: names the dictionary drop by ``DropId``."""
+    """Version-2 entry: names the dictionary drop by ``DropId``.
+
+    Version-3 entries use the same shape: a ``0x02`` (ZSTD) entry names
+    a trained dictionary drop, while a prefix-capable ``codec_id`` names
+    the warm-start source drop whose canonical prefix view is the
+    consumer's LZMA preset dictionary.
+    """
 
     codec_id: int
     class_id: int
     drop_id: DropId
+
+    @property
+    def is_prefix_source(self) -> bool:
+        """True when the entry's codec is prefix-capable (version 3)."""
+        return supports_prefix(self.codec_id)
 
 
 DictionaryEntry = InlineDictionary | DictionaryRef
@@ -74,9 +100,36 @@ class ResolvedDictionary:
     data: bytes
 
 
+@dataclass(frozen=True, slots=True, eq=True)
+class PrefixSource:
+    """A version-3 warm-start prefix entry, resolved as a descriptor.
+
+    ``source_drop_id`` names an ordinary drop of the image; the preset
+    dictionary is the codec's canonical prefix view of that drop's
+    plaintext (spec bit-level/59), derived lazily by the slab store.
+    """
+
+    codec_id: int
+    class_id: int
+    source_drop_id: DropId
+
+
+@dataclass(slots=True, eq=True)
+class ResolvedDictionarySection:
+    """Output of :func:`resolve_dictionary_section`.
+
+    ``dictionaries`` holds the trained byte dictionaries (v1 inline,
+    v2/v3 ZSTD entries) keyed by ``class_id``; ``prefix_sources`` holds
+    the version-3 warm-start prefix descriptors keyed by ``class_id``.
+    """
+
+    dictionaries: dict[int, ResolvedDictionary] = field(default_factory=dict)
+    prefix_sources: dict[int, PrefixSource] = field(default_factory=dict)
+
+
 @dataclass(slots=True, eq=True)
 class DictionarySection:
-    """Parsed dictionary section of either wire version."""
+    """Parsed dictionary section of wire version 1, 2 or 3."""
 
     version: int
     entries: list[DictionaryEntry] = field(default_factory=list)
@@ -87,6 +140,21 @@ class DictionarySection:
     @property
     def is_empty(self) -> bool:
         return not self.entries
+
+    @property
+    def prefix_entries(self) -> list[DictionaryRef]:
+        """Version-3 entries that are warm-start prefix sources."""
+        if self.version != DICTIONARY_SECTION_VERSION_3:
+            return []
+        return [
+            entry
+            for entry in self.entries
+            if isinstance(entry, DictionaryRef) and supports_prefix(entry.codec_id)
+        ]
+
+    @property
+    def has_prefix_sources(self) -> bool:
+        return bool(self.prefix_entries)
 
     def entry_for(self, dict_id: int, codec_id: int) -> DictionaryEntry | None:
         """The entry a drop's ``dict_id`` resolves to, or ``None``.
@@ -105,9 +173,9 @@ class DictionarySection:
 def parse_dictionary_section(cursor: Cursor) -> DictionarySection:
     """Parse a **version-1** (inline) dictionary section.
 
-    Version 2 is rejected with :class:`UnsupportedFeatureError` (the
-    pre-v2 behaviour); use :func:`parse_dictionary_section_any` for
-    either version.
+    Version 2 and version 3 are rejected with
+    :class:`UnsupportedFeatureError` (the pre-v2 behaviour); use
+    :func:`parse_dictionary_section_any` for any version.
     """
     section_version = cursor.read_u8()
     if section_version != DICTIONARY_SECTION_VERSION:
@@ -119,20 +187,26 @@ def parse_dictionary_section(cursor: Cursor) -> DictionarySection:
 
 
 def parse_dictionary_section_any(cursor: Cursor) -> DictionarySection:
-    """Parse a dictionary section of either wire version.
+    """Parse a dictionary section of wire version 1, 2 or 3.
 
     Unknown versions fail closed with :class:`UnsupportedFeatureError`
     (rule 2); truncated entries raise :class:`TruncatedError` (rule 3);
     a version-1 dictionary over 1 MiB is :class:`CorruptError`
     (rule 4); duplicate dictionary ids are :class:`CorruptError`
-    (rule 6).
+    (rule 6). Version-3 entry codec ids are validated when the section
+    is resolved (:func:`resolve_dictionary_section`), matching the
+    version-2 commitment checks that also run at resolution time.
     """
     section_version = cursor.read_u8()
-    if section_version not in (DICTIONARY_SECTION_VERSION, DICTIONARY_SECTION_VERSION_2):
+    if section_version not in (
+        DICTIONARY_SECTION_VERSION,
+        DICTIONARY_SECTION_VERSION_2,
+        DICTIONARY_SECTION_VERSION_3,
+    ):
         raise UnsupportedFeatureError(
             f"dictionary_section version {section_version} "
             f"(supported: {DICTIONARY_SECTION_VERSION}, "
-            f"{DICTIONARY_SECTION_VERSION_2})"
+            f"{DICTIONARY_SECTION_VERSION_2}, {DICTIONARY_SECTION_VERSION_3})"
         )
     return _parse_entries(cursor, section_version)
 
@@ -197,26 +271,44 @@ def _check_unique_ids(entries: list[DictionaryEntry]) -> None:
         seen.add(entry.class_id)
 
 
-def resolve_dictionaries(
+def resolve_dictionary_section(
     section: DictionarySection,
     lookup: Callable[[bytes], bytes | None],
-) -> dict[int, ResolvedDictionary]:
-    """Resolve every entry to concrete bytes, keyed by ``class_id``.
+) -> ResolvedDictionarySection:
+    """Resolve every entry of ``section`` to bytes or a prefix source.
 
-    Version-1 entries pass through unchanged. Version-2 entries name a
-    dictionary drop: ``lookup`` receives the entry's 32-byte ``drop_id``
-    and returns the drop's decoded plaintext (it is a standalone
-    ``NO_DICT`` STORE drop), or ``None`` when no slab holds it. The
-    plaintext is then verified — ``BLAKE3(plaintext) == drop_id`` — and
-    a missing drop, a decode failure, or a mismatch fails closed with
-    :class:`CorruptError`. ``codec_id`` is carried through so drop
-    reads can apply the §3.3 matching rule (``class_id`` **and** codec).
+    Version-1 entries pass through unchanged. Version-2 entries (and
+    version-3 ``0x02`` ZSTD entries) name a dictionary drop: ``lookup``
+    receives the entry's 32-byte ``drop_id`` and returns the drop's
+    decoded plaintext (a standalone ``NO_DICT`` STORE drop), or ``None``
+    when no slab holds it. The plaintext is verified —
+    ``BLAKE3(plaintext) == drop_id`` — and a missing drop, a decode
+    failure, or a mismatch fails closed with :class:`CorruptError`.
+
+    Version-3 entries whose ``codec_id`` is prefix-capable become
+    :class:`PrefixSource` descriptors (resolved lazily by the slab
+    store — the source drop may itself be a prefix consumer). Any other
+    codec id in a version-3 entry is :class:`UnsupportedFeatureError`
+    (spec bit-level/59 rule 1).
     """
-    resolved: dict[int, ResolvedDictionary] = {}
+    resolved = ResolvedDictionarySection()
     for entry in section.entries:
         if isinstance(entry, InlineDictionary):
-            resolved[entry.class_id] = ResolvedDictionary(
+            resolved.dictionaries[entry.class_id] = ResolvedDictionary(
                 codec_id=entry.codec_id, class_id=entry.class_id, data=entry.data
+            )
+            continue
+        if section.version == DICTIONARY_SECTION_VERSION_3 and entry.codec_id != CODEC_ZSTD:
+            if not supports_prefix(entry.codec_id):
+                raise UnsupportedFeatureError(
+                    f"dictionary_section v3 entry codec 0x{entry.codec_id:02X} "
+                    f"(class {entry.class_id}) is neither ZSTD nor a "
+                    "warm-start prefix codec"
+                )
+            resolved.prefix_sources[entry.class_id] = PrefixSource(
+                codec_id=entry.codec_id,
+                class_id=entry.class_id,
+                source_drop_id=entry.drop_id,
             )
             continue
         label = (
@@ -235,23 +327,43 @@ def resolve_dictionaries(
                 f"{label}: commitment mismatch — BLAKE3(plaintext) = "
                 f"{DropId.from_bytes(actual)}, section entry references {entry.drop_id}"
             )
-        resolved[entry.class_id] = ResolvedDictionary(
+        resolved.dictionaries[entry.class_id] = ResolvedDictionary(
             codec_id=entry.codec_id, class_id=entry.class_id, data=plaintext
         )
     return resolved
 
 
+def resolve_dictionaries(
+    section: DictionarySection,
+    lookup: Callable[[bytes], bytes | None],
+) -> dict[int, ResolvedDictionary]:
+    """Resolve trained dictionary entries to concrete bytes, keyed by
+    ``class_id``.
+
+    Version-1 inline entries and version-2/version-3 ``0x02`` ZSTD
+    entries resolve to bytes; version-3 prefix sources are descriptors
+    with no bytes of their own and are skipped here (the slab store
+    resolves and caches their canonical prefix views; see
+    :func:`resolve_dictionary_section`).
+    """
+    return resolve_dictionary_section(section, lookup).dictionaries
+
+
 __all__ = [
     "DICTIONARY_SECTION_VERSION",
     "DICTIONARY_SECTION_VERSION_2",
+    "DICTIONARY_SECTION_VERSION_3",
     "DICT_ENTRY_V2_LEN",
     "MAX_DICT_SIZE",
     "DictionaryEntry",
     "DictionaryRef",
     "DictionarySection",
     "InlineDictionary",
+    "PrefixSource",
     "ResolvedDictionary",
+    "ResolvedDictionarySection",
     "parse_dictionary_section",
     "parse_dictionary_section_any",
     "resolve_dictionaries",
+    "resolve_dictionary_section",
 ]

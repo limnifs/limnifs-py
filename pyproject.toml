@@ -24,9 +24,20 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Optional codec backend: ZSTD drops (incl. dictionary-aided ones,
-# spec §5.13) raise UnsupportedFeatureError without this extra.
+# Optional codec backends: codecs whose backend is not installed raise
+# UnsupportedFeatureError. The zstd extra unlocks ZSTD drops (incl.
+# dictionary-aided ones, spec §5.13); brotli unlocks Brotli drops and
+# Brotli-coded metadata blobs (0x04). xz/transforms need only Python's
+# stdlib lzma module and carry no third-party package; the empty extras
+# name those capabilities explicitly. all pulls every third-party backend.
 zstd = ["zstandard>=0.23"]
+brotli = ["brotli>=1.1"]
+xz = []
+transforms = []
+all = [
+    "zstandard>=0.23",
+    "brotli>=1.1",
+]
 dev = [
     "pytest>=7.0",
     "ruff>=0.4",
