@@ -25,8 +25,10 @@ Supported codecs:
   decoded through the stdlib ``lzma`` module; they accept the canonical
   warm-start prefix view too.
 - ``0x35`` ml-xform, ``0x36`` precomp-deflate, ``0x37`` precomp-jpeg:
-  registered profile codecs this reference reader recognises but does
-  not decode; calls raise :class:`UnsupportedFeatureError`.
+  container-aware profile transforms (spec bit-level/60, 61, 62), all
+  decoded through Python's standard library (stdlib ``lzma`` for the
+  inner XZ stream; ``zlib``-compatible DEFLATE token prediction and
+  JPEG entropy re-encoding in pure Python).
 
 Warm-start prefix codecs (``supports_prefix``) take their preset
 dictionary from :func:`derive_prefix` of the source drop's plaintext
@@ -38,6 +40,9 @@ from __future__ import annotations
 import lz4.block
 
 from limnifs.error import CorruptError, UnsupportedFeatureError
+from limnifs.ml_xform import decode_ml_xform
+from limnifs.precomp_deflate import decode_precomp_deflate
+from limnifs.precomp_jpeg import decode_precomp_jpeg
 from limnifs.transforms import (
     decode_shuffle_xz,
     decode_text_xform,
@@ -64,11 +69,11 @@ CODEC_TEXT_XFORM = 0x32
 CODEC_SHUFFLE_XZ = 0x33
 # Codec id 0x34: xml-xform (XMF1 container over xz).
 CODEC_XML_XFORM = 0x34
-# Codec id 0x35: ml-xform (recognised, no decoder in this reader).
+# Codec id 0x35: ml-xform (MLF1 container over xz).
 CODEC_ML_XFORM = 0x35
-# Codec id 0x36: precomp-deflate (recognised, no decoder in this reader).
+# Codec id 0x36: precomp-deflate (PCD1/PCD2 containers over xz).
 CODEC_PRECOMP_DEFLATE = 0x36
-# Codec id 0x37: precomp-jpeg (recognised, no decoder in this reader).
+# Codec id 0x37: precomp-jpeg (PCJ1/PCJ2/PCJ3 containers).
 CODEC_PRECOMP_JPEG = 0x37
 
 #: Codecs whose inner XZ stream accepts a warm-start preset dictionary.
@@ -77,11 +82,8 @@ PREFIX_CAPABLE_CODECS = frozenset(
 )
 
 #: Registered profile codecs this reader names but does not decode.
-UNIMPLEMENTED_CODEC_NAMES = {
-    CODEC_ML_XFORM: "ml-xform",
-    CODEC_PRECOMP_DEFLATE: "precomp-deflate",
-    CODEC_PRECOMP_JPEG: "precomp-jpeg",
-}
+#: Empty since 0x35-0x37 gained decoders; kept for API compatibility.
+UNIMPLEMENTED_CODEC_NAMES: dict[int, str] = {}
 
 #: Message fragment naming the extra that unlocks ZSTD.
 ZSTD_EXTRA_HINT = "install the 'zstd' extra (pip install limnifs[zstd])"
@@ -233,6 +235,32 @@ def decompress(
         if codec_id == CODEC_SHUFFLE_XZ:
             return decode_shuffle_xz(compressed, expected_len, prefix_view=prefix_view)
         return decode_xml_xform(compressed, expected_len, prefix_view=prefix_view)
+    if codec_id == CODEC_ML_XFORM:
+        if dictionary is not None:
+            raise CorruptError("ml-xform codec drop must not reference a dictionary")
+        if prefix_view is not None:
+            raise CorruptError("ml-xform codec drop must not take a prefix view")
+        return decode_ml_xform(compressed, expected_len)
+    if codec_id == CODEC_PRECOMP_DEFLATE:
+        if dictionary is not None:
+            raise CorruptError(
+                "precomp-deflate codec drop must not reference a dictionary"
+            )
+        if prefix_view is not None:
+            raise CorruptError(
+                "precomp-deflate codec drop must not take a prefix view"
+            )
+        return decode_precomp_deflate(compressed, expected_len)
+    if codec_id == CODEC_PRECOMP_JPEG:
+        if dictionary is not None:
+            raise CorruptError(
+                "precomp-jpeg codec drop must not reference a dictionary"
+            )
+        if prefix_view is not None:
+            raise CorruptError(
+                "precomp-jpeg codec drop must not take a prefix view"
+            )
+        return decode_precomp_jpeg(compressed, expected_len)
     if codec_id in UNIMPLEMENTED_CODEC_NAMES:
         raise UnsupportedFeatureError(
             f"decompress codec 0x{codec_id:02X} "
