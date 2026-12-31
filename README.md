@@ -22,7 +22,10 @@ pip install limnifs[all]       # zstd + brotli
 `xz`, `transforms` are capability markers with no third-party dependencies:
 the `xz` (0x03), `text-xform` (0x32), `shuffle+xz` (0x33) and `xml-xform`
 (0x34) decoders run on Python's standard-library `lzma` module and are
-available in the base install whenever CPython was built with `lzma`.
+available in the base install whenever CPython was built with `lzma`. The
+`ml-xform` (0x35), `precomp-deflate` (0x36) and `precomp-jpeg` (0x37)
+decoders also run on the standard library only (`lzma` and `zlib`) and are
+part of the base install.
 
 ### Supported codecs
 
@@ -36,12 +39,15 @@ available in the base install whenever CPython was built with `lzma`.
 | `0x32` | text-xform | stdlib `lzma` | `TXF1` word-replacing transform over XZ; warm start |
 | `0x33` | shuffle+xz | stdlib `lzma` | `ByteShuffle` (item size 4) ahead of XZ; warm start |
 | `0x34` | xml-xform | stdlib `lzma` | `XMF1` word + XML markup-token transform over XZ; warm start |
-| `0x35` | ml-xform | — | recognised, no decoder (`UnsupportedFeatureError`) |
-| `0x36` | precomp-deflate | — | recognised, no decoder (`UnsupportedFeatureError`) |
-| `0x37` | precomp-jpeg | — | recognised, no decoder (`UnsupportedFeatureError`) |
+| `0x35` | ml-xform | stdlib `lzma` | `MLF1` canonical tensor stream + reconstruction section (safetensors, PyTorch zip, HDF5; raw fallback) |
+| `0x36` | precomp-deflate | stdlib `lzma` | `PCD1`/`PCD2`: exact token metadata (`meta_mode` 0) and zlib parse-predictor deviations (`meta_mode` 1, ids 1–15) |
+| `0x37` | precomp-jpeg | stdlib `lzma` | `PCJ1` zigzag planes, `PCJ2` baseline arithmetic stream, `PCJ3` progressive SOF2 container |
 
 Codecs whose optional backend is not installed raise
-`UnsupportedFeatureError` and everything else keeps working.
+`UnsupportedFeatureError` and everything else keeps working. The 0x35–0x37
+containers (spec bit-level/60–62) are self-describing and decode from the
+spec layouts; malformed or oversized containers (including an inner XZ stream
+that expands past its declared `payload_len`) fail closed with `CorruptError`.
 
 ## Dictionary section
 

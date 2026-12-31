@@ -89,6 +89,56 @@ def xz_decompress(
     return result
 
 
+def xz_decompress_bounded(compressed: bytes, expected_len: int) -> bytes:
+    """Decode a cold XZ stream without decompressing past ``expected_len``.
+
+    Same result as :func:`xz_decompress` with no prefix, but the stdlib
+    decoder is capped at ``expected_len + 1`` output bytes so a crafted
+    stream cannot expand past the container's declared payload length and
+    exhaust memory before the length check fires.
+    """
+    if _lzma is None:
+        raise UnsupportedFeatureError(f"xz codec ({XZ_EXTRA_HINT})")
+    if not compressed:
+        raise CorruptError("xz: empty input")
+    out = bytearray()
+    remaining = compressed
+    while remaining:
+        dec = _lzma.LZMADecompressor(format=_lzma.FORMAT_XZ)
+        limit = expected_len - len(out) + 1
+        if limit < 1:
+            raise CorruptError(
+                f"xz decompress: result length exceeds expected_len {expected_len}"
+            )
+        try:
+            out += dec.decompress(remaining, max_length=limit)
+        except _lzma.LZMAError as e:
+            raise CorruptError(f"xz decompress failed: {e}") from e
+        if len(out) > expected_len:
+            raise CorruptError(
+                f"xz decompress: result length exceeds expected_len {expected_len}"
+            )
+        if not dec.eof:
+            raise CorruptError("xz: stream truncated (end of stream not reached)")
+        remaining = dec.unused_data
+        if remaining:
+            # Stream padding between/after streams: zero bytes, a
+            # multiple of four (XZ spec).
+            pad = 0
+            while pad < len(remaining) and remaining[pad] == 0:
+                pad += 1
+            if pad:
+                if pad % 4 != 0:
+                    raise CorruptError("xz: stream padding is not a multiple of 4")
+                remaining = remaining[pad:]
+    if len(out) != expected_len:
+        raise CorruptError(
+            f"xz decompress: result length {len(out)} does not match "
+            f"plaintext_len {expected_len}"
+        )
+    return bytes(out)
+
+
 def _decompress_cold(compressed: bytes) -> bytes:
     """Decode a cold XZ stream (possibly concatenated streams)."""
     if not compressed:
@@ -429,4 +479,5 @@ __all__ = [
     "lzma2_dict_size_from_prop",
     "xz_available",
     "xz_decompress",
+    "xz_decompress_bounded",
 ]

@@ -735,10 +735,10 @@ class TestCodecRegistryProfile:
             (CODEC_PRECOMP_JPEG, "precomp-jpeg"),
         ],
     )
-    def test_recognised_but_unimplemented_codecs_raise(
+    def test_container_codecs_reject_bad_magic_as_corrupt(
         self, codec_id: int, name: str
     ) -> None:
-        with pytest.raises(UnsupportedFeatureError, match=name):
+        with pytest.raises(CorruptError, match=name):
             decompress(codec_id, b"data", 4)
 
     def test_prefix_view_rejected_by_non_prefix_codecs(self) -> None:
